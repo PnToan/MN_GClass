@@ -150,6 +150,7 @@ fn prepare_parts(material_state: &MaterialStateInput, cfg: &SheetConfig, global_
             perimeter: 2.0 * (v0.w + v0.h),
             is_low_fill: !v0.is_rect && v0.fill_ratio < 0.78,
             has_holes: !v0.holes.is_empty(),
+            has_cavity_host: v0.cover_strips.len() > 1 && (min_bbox_area - area) >= 80_000.0,
             two_sided: p.two_sided == Some(true)
                 || p.manual_cluster_children.as_ref().is_some_and(|cs| cs.iter().any(|c| c.two_sided == Some(true))),
             variants, area, min_bbox_area, max_dim, min_dim, small_part, small_part_clearance, room_id,
@@ -199,7 +200,11 @@ fn build_order_subset(
         let (pa, pb) = (&parts[a], &parts[b]);
         if two_sided_first && pa.two_sided != pb.two_sided { return pb.two_sided.cmp(&pa.two_sided); }
         if let Some(bs) = boosts { if bs[a] != bs[b] { return bs[b].cmp(&bs[a]); } }
-        if sis && pa.has_holes != pb.has_holes { return pb.has_holes.cmp(&pa.has_holes); }
+        if sis {
+            let ha = pa.has_holes || pa.has_cavity_host;
+            let hb = pb.has_holes || pb.has_cavity_host;
+            if ha != hb { return hb.cmp(&ha); }
+        }
         cmp_order(pa, pb, order).then_with(|| a.cmp(&b))
     });
     idxs
@@ -222,6 +227,23 @@ fn pack_order_onto(
 
     for &p_idx in order {
         let pspec = &parts[p_idx];
+
+        // 0. Exact center/aligned hole-in-part placement (captures circles in ovals, tight frames)
+        if cfg.sheet_in_sheet {
+            let mut best_hole: Option<(usize, usize, f64, f64, f64)> = None;
+            for (s_idx, sh) in sheets.iter().enumerate() {
+                if sh.hole_items.is_empty() { continue; }
+                if let Some((vi, x, y, sc)) = sh.find_hole_placement(parts, cfg, p_idx) {
+                    if best_hole.is_none_or(|b| sc < b.4) {
+                        best_hole = Some((s_idx, vi, x, y, sc));
+                    }
+                }
+            }
+            if let Some((si, vi, x, y, _)) = best_hole {
+                sheets[si].commit_placement(parts, cfg, p_idx, vi, x, y);
+                continue;
+            }
+        }
 
         // 1. Tight polygon interlocking slide for low-fill arches/L/U shapes (O(1) bounded sheet check)
         if pspec.is_low_fill {
@@ -340,7 +362,11 @@ fn try_repack_subset(
         sub.sort_by(|&a, &b| {
             let (pa, pb) = (&parts[a], &parts[b]);
             if two_sided_first && pa.two_sided != pb.two_sided { return pb.two_sided.cmp(&pa.two_sided); }
-            if cfg.sheet_in_sheet && pa.has_holes != pb.has_holes { return pb.has_holes.cmp(&pa.has_holes); }
+            if cfg.sheet_in_sheet {
+                let ha = pa.has_holes || pa.has_cavity_host;
+                let hb = pb.has_holes || pb.has_cavity_host;
+                if ha != hb { return hb.cmp(&ha); }
+            }
             cmp_order(pa, pb, ord_kind).then_with(|| a.cmp(&b))
         });
         if let Some(res) = pack_order(parts, cfg, &sub, rule, bf_all, Some(target)) {
@@ -369,7 +395,23 @@ fn try_evict_sheet(
     for it in &best[min_idx].items {
         let p_idx = it.part_idx as usize;
         let mut placed = false;
-        if parts[p_idx].is_low_fill {
+        if cfg.sheet_in_sheet {
+            let mut best_hole: Option<(usize, usize, f64, f64, f64)> = None;
+            for (si, sh) in trial.iter().enumerate() {
+                if protect_two_sided && parts[p_idx].two_sided && !sh.has_two_sided { continue; }
+                if sh.hole_items.is_empty() { continue; }
+                if let Some((vi, x, y, sc)) = sh.find_hole_placement(parts, cfg, p_idx) {
+                    if best_hole.is_none_or(|b| sc < b.4) {
+                        best_hole = Some((si, vi, x, y, sc));
+                    }
+                }
+            }
+            if let Some((si, vi, x, y, _)) = best_hole {
+                trial[si].commit_placement(parts, cfg, p_idx, vi, x, y);
+                placed = true;
+            }
+        }
+        if !placed && parts[p_idx].is_low_fill {
             for sh in &mut trial {
                 if protect_two_sided && parts[p_idx].two_sided && !sh.has_two_sided { continue; }
                 if !sh.low_fill_items.is_empty() {
@@ -570,7 +612,11 @@ fn squeeze_sheets_opts(
             scored.sort_by(|a, b| {
                 let (pa, pb) = (&parts[a.0], &parts[b.0]);
                 if two_sided_first && pa.two_sided != pb.two_sided { return pb.two_sided.cmp(&pa.two_sided); }
-                if cfg.sheet_in_sheet && pa.has_holes != pb.has_holes { return pb.has_holes.cmp(&pa.has_holes); }
+                if cfg.sheet_in_sheet {
+                    let ha = pa.has_holes || pa.has_cavity_host;
+                    let hb = pb.has_holes || pb.has_cavity_host;
+                    if ha != hb { return hb.cmp(&ha); }
+                }
                 b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
             });
             let ord: Vec<usize> = scored.into_iter().map(|(i, _)| i).collect();
@@ -640,16 +686,36 @@ fn squeeze_sheets_opts(
         let scan_cap = k_idx.len().min(18);
         for &(pi, _) in &scored {
             let mut placed = false;
-            let (mut bs1, mut bs2, mut bf) = (f64::MAX, f64::MAX, None);
-            for &si in &k_idx[..scan_cap] {
-                if !strict_two_sided && two_sided_first && parts[pi].two_sided && !kept[si].has_two_sided {
-                    continue;
+            if cfg.sheet_in_sheet {
+                let mut best_hole: Option<(usize, usize, f64, f64, f64)> = None;
+                for &si in &k_idx[..scan_cap] {
+                    if !strict_two_sided && two_sided_first && parts[pi].two_sided && !kept[si].has_two_sided {
+                        continue;
+                    }
+                    if kept[si].hole_items.is_empty() { continue; }
+                    if let Some((vi, x, y, sc)) = kept[si].find_hole_placement(parts, cfg, pi) {
+                        if best_hole.is_none_or(|b| sc < b.4) {
+                            best_hole = Some((si, vi, x, y, sc));
+                        }
+                    }
                 }
-                if let Some((vi, x, y, s1, s2)) = kept[si].find_best_free_rect(parts, cfg, pi, rule, bs1, bs2) {
-                    bs1 = s1; bs2 = s2; bf = Some((si, vi, x, y));
+                if let Some((si, vi, x, y, _)) = best_hole {
+                    kept[si].commit_placement(parts, cfg, pi, vi, x, y);
+                    placed = true;
                 }
             }
-            if let Some((si, vi, x, y)) = bf { kept[si].commit_placement(parts, cfg, pi, vi, x, y); placed = true; }
+            if !placed {
+                let (mut bs1, mut bs2, mut bf) = (f64::MAX, f64::MAX, None);
+                for &si in &k_idx[..scan_cap] {
+                    if !strict_two_sided && two_sided_first && parts[pi].two_sided && !kept[si].has_two_sided {
+                        continue;
+                    }
+                    if let Some((vi, x, y, s1, s2)) = kept[si].find_best_free_rect(parts, cfg, pi, rule, bs1, bs2) {
+                        bs1 = s1; bs2 = s2; bf = Some((si, vi, x, y));
+                    }
+                }
+                if let Some((si, vi, x, y)) = bf { kept[si].commit_placement(parts, cfg, pi, vi, x, y); placed = true; }
+            }
             if !placed { leftover.push(pi); }
         }
         let budget_new = best.len().saturating_sub(kept.len());
@@ -1478,5 +1544,107 @@ mod tests {
         assert!(layout.safety_certified);
         let total_placed: usize = layout.sheets.iter().map(|s| s.placements.len()).sum();
         assert_eq!(total_placed, 72);
+    }
+
+    fn make_rounded_rect_loop(x0: f64, y0: f64, w: f64, h: f64, r: f64, segs_per_corner: usize) -> Vec<[f64; 2]> {
+        let mut pts = Vec::with_capacity(segs_per_corner * 4);
+        let corners = [
+            (x0 + w - r, y0 + r, -std::f64::consts::FRAC_PI_2, 0.0),
+            (x0 + w - r, y0 + h - r, 0.0, std::f64::consts::FRAC_PI_2),
+            (x0 + r, y0 + h - r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI),
+            (x0 + r, y0 + r, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2),
+        ];
+        for &(cx, cy, a0, a1) in &corners {
+            for k in 0..=segs_per_corner {
+                let a = a0 + (a1 - a0) * (k as f64 / segs_per_corner as f64);
+                pts.push([cx + r * a.cos(), cy + r * a.sin()]);
+            }
+        }
+        pts
+    }
+
+    #[test]
+    fn test_e_circle_nested_inside_oval_hole() {
+        let outer = vec![[0.0, 0.0], [601.0, 0.0], [601.0, 664.0], [0.0, 664.0]];
+        let oval_hole = make_rounded_rect_loop(50.0, 50.0, 501.0, 564.0, 180.0, 8);
+        let frame = make_part("mirror_frame", outer, Some(vec![oval_hole]));
+
+        let mut circle_pts = Vec::with_capacity(32);
+        for k in 0..32 {
+            let a = 2.0 * std::f64::consts::PI * (k as f64 / 32.0);
+            circle_pts.push([225.0 + 225.0 * a.cos(), 225.0 + 225.0 * a.sin()]);
+        }
+        let seat = make_part("round_seat_450", circle_pts, None);
+
+        let mat = MaterialStateInput {
+            key: None,
+            material: Some("BT133H".to_string()),
+            thickness: Some(17.5),
+            group_index: None,
+            configuration: Some(ConfigurationInput {
+                board_width: Some(700.0),
+                board_height: Some(750.0),
+                edge_margin: Some(3.0),
+                part_spacing: Some(5.0),
+                sheet_in_sheet: Some(true),
+                rotation_divisions: Some(1),
+                ..Default::default()
+            }),
+            original_part_count: Some(2),
+            parts: vec![frame, seat],
+            learning_key: None,
+            optimization_seed: Some(42),
+        };
+
+        let layout = optimize_material_layout(&mat, |_, _, _, _, _| {});
+        assert!(layout.safety_certified);
+        assert_eq!(layout.sheets.len(), 1, "Round seat 450mm must nest centered inside 501x564 oval hole");
+        assert_eq!(layout.sheets[0].placements.len(), 2);
+    }
+
+    #[test]
+    fn test_f_high_fill_l_shape_two_level_cavity_nesting() {
+        // L-shaped desk top (780x2160, fill_ratio ~0.805, 615x520 L-cavity)
+        let desk = make_part(
+            "desk_L",
+            vec![
+                [0.0, 0.0], [165.0, 0.0], [165.0, 520.0],
+                [780.0, 520.0], [780.0, 2160.0], [0.0, 2160.0],
+            ],
+            None,
+        );
+        // Side frame 510x513.5 with 302.5x310 hole
+        let side = make_part(
+            "side_510_holed",
+            vec![[0.0, 0.0], [510.0, 0.0], [510.0, 513.5], [0.0, 513.5]],
+            Some(vec![vec![[103.0, 101.0], [405.5, 101.0], [405.5, 411.0], [103.0, 411.0]]]),
+        );
+        let shelf1 = make_rect_part("shelf_1", 104.5, 248.0, false);
+        let shelf2 = make_rect_part("shelf_2", 104.5, 248.0, false);
+
+        let mat = MaterialStateInput {
+            key: None,
+            material: Some("BT133H".to_string()),
+            thickness: Some(17.5),
+            group_index: None,
+            configuration: Some(ConfigurationInput {
+                board_width: Some(820.0),
+                board_height: Some(2200.0),
+                edge_margin: Some(3.0),
+                part_spacing: Some(5.0),
+                sheet_in_sheet: Some(true),
+                rotation_divisions: Some(4),
+                ..Default::default()
+            }),
+            original_part_count: Some(4),
+            parts: vec![desk, side, shelf1, shelf2],
+            learning_key: None,
+            optimization_seed: Some(42),
+        };
+
+        let layout = optimize_material_layout(&mat, |_, _, _, _, _| {});
+        assert!(layout.safety_certified);
+        assert_eq!(layout.sheets.len(), 1, "All 4 parts must nest in 1 sheet via L-cavity + 2-level hole");
+        assert_eq!(layout.sheets[0].placements.len(), 4);
     }
 }

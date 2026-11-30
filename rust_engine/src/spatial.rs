@@ -55,6 +55,7 @@ pub struct PartSpec {
     pub small_part_clearance: f64,
     pub is_low_fill: bool,
     pub has_holes: bool,
+    pub has_cavity_host: bool,
     pub two_sided: bool,
     pub room_id: u32,
     pub shape_hash: u64,
@@ -125,6 +126,7 @@ pub struct SpatialSheet {
     pub max_free_long: f64,
     pub max_free_short: f64,
     pub low_fill_items: Vec<u16>,
+    pub hole_items: Vec<u16>,
     pub has_two_sided: bool,
     pub all_pure_rect_uniform: bool,
     grid: Option<Box<SpatialGrid>>,
@@ -141,6 +143,7 @@ impl SpatialSheet {
             max_free_long: cfg.usable_w.max(cfg.usable_h),
             max_free_short: cfg.usable_w.min(cfg.usable_h),
             low_fill_items: Vec::new(),
+            hole_items: Vec::new(),
             has_two_sided: false,
             all_pure_rect_uniform: true,
             grid: None,
@@ -378,6 +381,79 @@ impl SpatialSheet {
         best
     }
 
+    /// Exact hole-in-part placement trying hole center first, then aligned edge/corner candidates.
+    pub fn find_hole_placement(
+        &self, parts: &[PartSpec], cfg: &SheetConfig, part_idx: usize,
+    ) -> Option<(usize, f64, f64, f64)> {
+        if !cfg.sheet_in_sheet || self.hole_items.is_empty() { return None; }
+        let pspec = &parts[part_idx];
+        let mut best: Option<(usize, f64, f64, f64)> = None;
+        for &h_idx_u16 in &self.hole_items {
+            let host = self.items[h_idx_u16 as usize];
+            let host_var = &parts[host.part_idx as usize].variants[host.var_idx as usize];
+            for hole in &host_var.holes {
+                let (hw, hh) = (hole.bbox.w(), hole.bbox.h());
+                let min_edge_clear = 2.0 * cfg.spacing;
+                if pspec.min_dim + min_edge_clear > hw.min(hh) - 0.05
+                    || pspec.max_dim + min_edge_clear > hw.max(hh) - 0.05
+                {
+                    continue;
+                }
+                let hole_score = (hw * hh - pspec.area).max(0.0);
+                if best.is_some_and(|b| hole_score >= b.3 - 1e-6) { continue; }
+                for (v_idx, var) in pspec.variants.iter().enumerate() {
+                    let hx0 = host.x + hole.bbox.min_x;
+                    let hy0 = host.y + hole.bbox.min_y;
+                    let cx_mid = hx0 + 0.5 * (hw - var.w);
+                    let cy_mid = hy0 + 0.5 * (hh - var.h);
+                    let req_a = cfg.req_clearance_at(pspec.small_part, pspec.small_part_clearance, cx_mid, cy_mid, var.w, var.h);
+                    let eff_gap = req_a.max(host.req_clr);
+                    if var.w + 2.0 * eff_gap > hw - 0.05 || var.h + 2.0 * eff_gap > hh - 0.05 {
+                        continue;
+                    }
+                    let pad = eff_gap + 0.25;
+                    let lx = hx0 + pad;
+                    let rx = hx0 + hw - var.w - pad;
+                    let by = hy0 + pad;
+                    let ty = hy0 + hh - var.h - pad;
+                    let mut cands: [(f64, f64); 9] = [(cx_mid, cy_mid); 9];
+                    let mut n_cand = 0usize;
+                    let raw_pts: [(f64, f64); 9] = if var.is_rect {
+                        [
+                            (lx, by), (rx, by), (lx, ty), (rx, ty),
+                            (cx_mid, by), (cx_mid, ty), (lx, cy_mid), (rx, cy_mid),
+                            (cx_mid, cy_mid),
+                        ]
+                    } else {
+                        [
+                            (cx_mid, cy_mid),
+                            (lx, cy_mid), (rx, cy_mid), (cx_mid, by), (cx_mid, ty),
+                            (lx, by), (rx, by), (lx, ty), (rx, ty),
+                        ]
+                    };
+                    for (px, py) in raw_pts {
+                        if !cands[..n_cand].iter().any(|&(qx, qy)| (px - qx).abs() <= 1.0 && (py - qy).abs() <= 1.0) {
+                            cands[n_cand] = (px, py);
+                            n_cand += 1;
+                        }
+                    }
+                    let mut placed_here = false;
+                    for &(cx, cy) in &cands[..n_cand] {
+                        if poly_contained_in_hole_exact(var, cx, cy, hole, host.x, host.y, eff_gap)
+                            && self.can_place(parts, cfg, part_idx, v_idx, cx, cy)
+                        {
+                            best = Some((v_idx, cx, cy, hole_score));
+                            placed_here = true;
+                            break;
+                        }
+                    }
+                    if placed_here { break; }
+                }
+            }
+        }
+        best
+    }
+
     fn inject_clipped_rect(
         &self, parts: &[PartSpec], cfg: &SheetConfig,
         added: &mut Vec<FreeRect>, raw: BBox, ox: f64, oy: f64, prev_count: usize,
@@ -391,22 +467,33 @@ impl SpatialSheet {
         ];
         for prev_i in 0..prev_count {
             let prev_item = &self.items[prev_i];
-            if cfg.sheet_in_sheet {
-                let prev_var = &parts[prev_item.part_idx as usize].variants[prev_item.var_idx as usize];
-                if !prev_var.holes.is_empty() {
-                    let inside_prev_hole = prev_var.holes.iter().any(|ph| {
-                        corners.iter().all(|c| {
-                            let local_pt = Pt { x: c.x - prev_item.x, y: c.y - prev_item.y };
-                            point_in_poly_local(local_pt, &ph.pts, &ph.chunks, 0.0)
-                        })
-                    });
-                    if inside_prev_hole { continue; }
-                }
+            let prev_var = &parts[prev_item.part_idx as usize].variants[prev_item.var_idx as usize];
+            if cfg.sheet_in_sheet && !prev_var.holes.is_empty() {
+                let inside_prev_hole = prev_var.holes.iter().any(|ph| {
+                    corners.iter().all(|c| {
+                        let local_pt = Pt { x: c.x - prev_item.x, y: c.y - prev_item.y };
+                        point_in_poly_local(local_pt, &ph.pts, &ph.chunks, 0.0)
+                    })
+                });
+                if inside_prev_hole { continue; }
             }
-            let pb = self.item_boxes[prev_i];
             let pg = prev_item.req_clr;
-            fr_list = clip_rects_against_box(fr_list, pb[0] - pg, pb[1] - pg, pb[2] + pg, pb[3] + pg);
-            if fr_list.is_empty() { return; }
+            if prev_var.cover_strips.len() > 1 {
+                for s in &prev_var.cover_strips {
+                    fr_list = clip_rects_against_box(
+                        fr_list,
+                        prev_item.x + s[0] - pg,
+                        prev_item.y + s[1] - pg,
+                        prev_item.x + s[0] + s[2] + pg,
+                        prev_item.y + s[1] + s[3] + pg,
+                    );
+                    if fr_list.is_empty() { return; }
+                }
+            } else {
+                let pb = self.item_boxes[prev_i];
+                fr_list = clip_rects_against_box(fr_list, pb[0] - pg, pb[1] - pg, pb[2] + pg, pb[3] + pg);
+                if fr_list.is_empty() { return; }
+            }
         }
         for fr in fr_list { if fr.w >= 12.0 && fr.h >= 12.0 { added.push(fr); } }
     }
@@ -421,6 +508,7 @@ impl SpatialSheet {
         self.item_boxes.push([x, y, x + var.w, y + var.h]);
         self.used_area += pspec.area;
         if pspec.is_low_fill { self.low_fill_items.push(item_idx as u16); }
+        if !var.holes.is_empty() { self.hole_items.push(item_idx as u16); }
         if pspec.two_sided { self.has_two_sided = true; }
         if !var.is_rect || !var.holes.is_empty() || req_clr > cfg.spacing + 1e-6 || var.cover_strips.len() > 1 {
             self.all_pure_rect_uniform = false;

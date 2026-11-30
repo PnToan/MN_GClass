@@ -397,17 +397,45 @@ fn scanline_x_intervals(pts: &[Pt], y: f64) -> Vec<(f64, f64)> {
 /// so MaxRects preserves continuous concave space directly.
 fn compute_cover_strips(pts: &[Pt], w: f64, h: f64, bands: usize) -> Vec<[f64; 4]> {
     if pts.len() < 3 || w <= 1e-4 || h <= 1e-4 { return vec![[0.0, 0.0, w, h]]; }
-    let dy = h / bands as f64;
     let n = pts.len();
+    let mut y_ranges: Vec<(f64, f64)> = Vec::new();
+    if n <= 24 {
+        let mut ys: Vec<f64> = Vec::with_capacity(n + 2);
+        ys.push(0.0);
+        ys.push(h);
+        for p in pts { ys.push(p.y.clamp(0.0, h)); }
+        ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut levels: Vec<f64> = Vec::with_capacity(ys.len());
+        for y in ys {
+            if let Some(&last) = levels.last() {
+                if (y - last).abs() <= 1.0 { continue; }
+            }
+            levels.push(y);
+        }
+        if let Some(last) = levels.last_mut() {
+            if (h - *last).abs() <= 1.0 { *last = h; } else { levels.push(h); }
+        }
+        if levels.len() >= 2 && levels.len() <= 10 {
+            for win in levels.windows(2) {
+                if win[1] - win[0] >= 0.5 { y_ranges.push((win[0], win[1])); }
+            }
+        }
+    }
+    if y_ranges.is_empty() {
+        let dy = h / bands as f64;
+        for b in 0..bands {
+            let y0 = b as f64 * dy;
+            let y1 = if b + 1 == bands { h } else { (b + 1) as f64 * dy };
+            y_ranges.push((y0, y1));
+        }
+    }
     let mut strips: Vec<[f64; 4]> = Vec::new();
-    for b in 0..bands {
-        let y0 = b as f64 * dy;
-        let y1 = if b + 1 == bands { h } else { (b + 1) as f64 * dy };
+    for &(y0, y1) in &y_ranges {
         let mut ivs: Vec<(f64, f64)> = Vec::new();
         for frac in [0.05, 0.5, 0.95] { ivs.extend(scanline_x_intervals(pts, y0 + frac * (y1 - y0))); }
         for i in 0..n {
             let (p1, p2) = (pts[i], pts[(i + 1) % n]);
-            if p1.y.max(p2.y) < y0 - 1e-6 || p1.y.min(p2.y) > y1 + 1e-6 { continue; }
+            if p1.y.max(p2.y) <= y0 + 1e-6 || p1.y.min(p2.y) >= y1 - 1e-6 { continue; }
             if (p2.y - p1.y).abs() <= 1e-9 {
                 ivs.push((p1.x.min(p2.x), p1.x.max(p2.x)));
             } else {
@@ -693,9 +721,12 @@ pub fn build_oriented_poly(
     let is_rect = check_exact_rect(&rot_pts, w, h, poly_area, !holes_out.is_empty());
     let centroid = poly_centroid(&rot_pts);
     let centroid_inside = is_rect || point_in_poly_local(centroid, &rot_pts, &chunks, 0.0);
-    let cover_strips = if !is_rect && holes_out.is_empty() && fill_ratio > 0.20 && fill_ratio < 0.76 && (w * h > 30_000.0) {
+    let open_area = (w * h - poly_area).max(0.0);
+    let cover_strips = if !is_rect && holes_out.is_empty() && fill_ratio > 0.20 && (w * h > 30_000.0)
+        && (fill_ratio < 0.76 || (fill_ratio < 0.92 && open_area >= 40_000.0))
+    {
         let cs = compute_cover_strips(&rot_pts, w, h, 6);
-        if cs.len() <= 5 { cs } else { vec![[0.0, 0.0, w, h]] }
+        if cs.len() >= 2 && cs.len() <= 5 { cs } else { vec![[0.0, 0.0, w, h]] }
     } else {
         vec![[0.0, 0.0, w, h]]
     };
